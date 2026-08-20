@@ -1,0 +1,5 @@
+# deepseek-agent-harness
+__pycache__/
+*.pyc
+node_modules/
+cordis/test/result.json
