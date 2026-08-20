@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 from hooks.authorize import authorize  # noqa: E402
+from tools.tool_call_repair import repair_text_tool_calls, to_openai_tool_calls  # noqa: E402
 
 FILE_MAX_LINES, TOOL_RESULT_CAP = 2000, 16_000
 COMPACT_TRIGGER, KEEP_RECENT = 0.8, 20_000
@@ -190,7 +191,7 @@ def maybe_compact(messages, ledger):
     return compacted + tail
 
 
-def run(task, max_turns=MAX_TURNS_DEFAULT):
+def run(task, max_turns=MAX_TURNS_DEFAULT, steer=None):
     from openai import OpenAI
     client = OpenAI(base_url=base_url(), api_key=api_key())
     dialect = resolve_dialect()
@@ -199,24 +200,49 @@ def run(task, max_turns=MAX_TURNS_DEFAULT):
     messages = [{"role": "system", "content": agents_md},
                 {"role": "user", "content": f"[断点续传]\n{ledger.progress.read_text()[-2000:]}\n\n[TASK]\n{task}"}]
     for turn in range(max_turns):
+        # --- steering 原语（openclaw agent-loop.ts:512-517 宿主级简化）---
+        # 每轮先消化插话：人 > 任务完成度
+        if steer is not None and messages[-1]["role"] != "user":
+            interruption = steer()
+            if interruption:
+                messages.append({"role": "user",
+                                 "content": f"[steering] 操作者插话：{interruption}"})
+                ledger.wrap_up(f"[steer] 插话注入：{interruption[:80]}")
         messages = maybe_compact(messages, ledger)
         r = client.chat.completions.create(model=loop_model(), messages=messages,
                                            tools=TOOLS, **dialect["loop_kwargs"])
         msg = r.choices[0].message
-        if not msg.tool_calls:
+        # --- tool-call repair（T 组件修复层：纯文本工具调用升格，openclaw 同款思想）---
+        tool_calls = list(msg.tool_calls or [])
+        if not tool_calls and msg.content:
+            repaired = repair_text_tool_calls(msg.content, known_tools=TOOL_NAMES)
+            if repaired:
+                tool_calls = to_openai_tool_calls(repaired)
+                ledger.wrap_up(f"[repair] 纯文本工具调用升格×{len(repaired)} "
+                               f"语法={[x['_syntax'] for x in repaired]}")
+        if not tool_calls:
+            # steering 双重复查：有新插话时不得自然结束（消化后才准 agent_end）
+            if steer is not None and steer():
+                continue
             ledger.wrap_up(f"[done] {msg.content[:200]}")
             return msg.content
         messages.append({"role": "assistant", "content": msg.content or "",
-                         "tool_calls": [tc.model_dump() for tc in msg.tool_calls]})
-        for tc in msg.tool_calls:
-            try:
-                args = json.loads(tc.function.arguments or "{}")
-            except json.JSONDecodeError:
-                args = {}
-            ok, why = authorize(tc.function.name, args)
-            print(f"[audit] {tc.function.name} -> {'ALLOW' if ok else 'DENY ' + why}")
+                         "tool_calls": [tc if isinstance(tc, dict) else tc.model_dump()
+                                        for tc in tool_calls]})
+        for tc in tool_calls:
+            if isinstance(tc, dict):                 # repair 升格的调用（同受 L 组件门禁）
+                fname, tc_id = tc["function"]["name"], tc["id"]
+                args = json.loads(tc["function"]["arguments"] or "{}")
+            else:
+                fname, tc_id = tc.function.name, tc.id
+                try:
+                    args = json.loads(tc.function.arguments or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+            ok, why = authorize(fname, args)
+            print(f"[audit] {fname} -> {'ALLOW' if ok else 'DENY ' + why}")
             result = exec_tool(tc.function.name, args) if ok else f"DENIED: {why}"
-            messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+            messages.append({"role": "tool", "tool_call_id": tc_id, "content": result})
     ledger.wrap_up(f"[timeout] {max_turns} turns —— 交接：按 progress.md 续跑")
     return "TIMEOUT（已交接）"
 
@@ -246,6 +272,17 @@ def self_test():
         rc2 = subprocess.run(f"python3 governance/{py} --self-test", shell=True,
                              cwd=str(ROOT), capture_output=True, text=True)
         check(f"{py} --self-test", rc2.returncode == 0)
+    # 9 tool-call repair（T 组件修复层）
+    import tools.tool_call_repair as tcr
+    rc = subprocess.run("python3 tools/tool_call_repair.py", shell=True,
+                        cwd=str(ROOT), capture_output=True, text=True)
+    check("tool_call_repair --self-test", rc.returncode == 0)
+    n_json = len(tcr.repair_text_tool_calls(
+        '```json\n{"name": "grep_tree", "arguments": {"pattern": "x"}}\n```', TOOL_NAMES))
+    n_xml = len(tcr.repair_text_tool_calls(
+        '<tool_call>{"name": "agent_lint", "arguments": {}}</tool_call>', TOOL_NAMES))
+    n_nb = len(tcr.repair_text_tool_calls('先 agent_eval(trace="t.jsonl") 看看', TOOL_NAMES))
+    check("repair 三语法集成", n_json == 1 and n_xml == 1 and n_nb == 1)
     led = Ledger()
     n0 = len(led.progress.read_text())
     led.wrap_up("[self-test] 账本写入验证")

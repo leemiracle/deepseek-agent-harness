@@ -22,6 +22,13 @@ governance 三病 agent 形态：Goodhart = **跳过校验/假基线/选择性�
 
 本插件把 `hooks/authorize.py` 自身设为保护对象——**agent 改自己的权限规则 = 提权，fail-closed 拦截**。这是手册 11 章"进化闭环须有门禁"在权限层的落地。
 
+## 特色②： openclaw 同款两原语（2026-08-20）
+
+- **tool-call repair**（T 组件修复层）：模型以纯文本吐工具调用时，三语法解析（JSON-ish/`<tool_call>` XML/named-bracket）+ 白名单防噪 + 升格执行（同受 authorize 门禁）——拆借自 openclaw 2900 行独立包，见 `tools/tool_call_repair.py`
+- **steering 原语**（E 组件）：`run(..., steer=callback)` 每轮消化操作者插话，双重复查后才准自然结束——人 > 任务完成度（openclaw agent-loop.ts:512-517 宿主级简化）
+
+两个原语的文档化：[harness工程手册 12 章·骨架升级件](../工程化手册库/harness工程手册/12-最小harness实现.md)。
+
 ## 快速开始
 
 ```bash
